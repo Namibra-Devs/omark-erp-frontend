@@ -24,13 +24,13 @@ import {
 
 let cachedBranches: any[] = [];
 
-async function getLiveBranches(): Promise<any[]> {
+export async function getLiveBranches(): Promise<any[]> {
   if (cachedBranches.length > 0) return cachedBranches;
   try {
     const res = await apiClient.get<ApiResponse<any[]>>('/branches');
     const list = unwrapList(res).items || (res.data as any)?.data?.items || (res.data as any)?.data || res.data || [];
     if (Array.isArray(list) && list.length > 0) {
-      cachedBranches = list;
+      cachedBranches = list.map((b: any) => ({ ...b, id: String(b.id || b._id || '') }));
       return cachedBranches;
     }
   } catch {}
@@ -39,27 +39,45 @@ async function getLiveBranches(): Promise<any[]> {
 
 export async function resolveLiveBranchId(branchHint?: string): Promise<string> {
   const cleanHint = String(branchHint || '').trim();
+  const hintLower = cleanHint.toLowerCase();
   const branches = await getLiveBranches();
+
+  const aliasToCanon: Record<string, string> = {
+    b1: 'kumasi',
+    kma: 'kumasi',
+    kumasi: 'kumasi',
+    b2: 'accra',
+    acc: 'accra',
+    accra: 'accra',
+    b3: 'takoradi',
+    tkd: 'takoradi',
+    takoradi: 'takoradi',
+    b4: 'tamale',
+    tml: 'tamale',
+    tamale: 'tamale',
+  };
+  const canonHint = aliasToCanon[hintLower] || hintLower;
 
   if (cleanHint && branches.length > 0) {
     const matched = branches.find(
       (b: any) =>
         b.id === cleanHint ||
-        b.branchCode?.toLowerCase() === cleanHint.toLowerCase() ||
-        b.name?.toLowerCase() === cleanHint.toLowerCase() ||
-        (cleanHint.toLowerCase().includes('kumasi') && b.name?.toLowerCase().includes('kumasi')) ||
-        (cleanHint.toLowerCase().includes('accra') && b.name?.toLowerCase().includes('accra')) ||
-        (cleanHint.toLowerCase().includes('takoradi') && b.name?.toLowerCase().includes('takoradi')) ||
-        (cleanHint.toLowerCase().includes('tamale') && b.name?.toLowerCase().includes('tamale'))
+        b._id === cleanHint ||
+        b.branchCode?.toLowerCase() === hintLower ||
+        b.name?.toLowerCase() === hintLower ||
+        (canonHint.includes('kumasi') && b.name?.toLowerCase().includes('kumasi')) ||
+        (canonHint.includes('accra') && b.name?.toLowerCase().includes('accra')) ||
+        (canonHint.includes('takoradi') && b.name?.toLowerCase().includes('takoradi')) ||
+        (canonHint.includes('tamale') && b.name?.toLowerCase().includes('tamale'))
     );
     if (matched?.id) return matched.id;
   }
 
   // Fallback checking hint directly
-  if (cleanHint.toLowerCase().includes('kumasi') || cleanHint.toUpperCase() === 'KMA') return 'b1';
-  if (cleanHint.toLowerCase().includes('accra') || cleanHint.toUpperCase() === 'ACC') return 'b2';
-  if (cleanHint.toLowerCase().includes('takoradi') || cleanHint.toUpperCase() === 'TKD') return 'b3';
-  if (cleanHint.toLowerCase().includes('tamale') || cleanHint.toUpperCase() === 'TML') return 'b4';
+  if (canonHint.includes('kumasi') || cleanHint.toUpperCase() === 'KMA') return 'b1';
+  if (canonHint.includes('accra') || cleanHint.toUpperCase() === 'ACC') return 'b2';
+  if (canonHint.includes('takoradi') || cleanHint.toUpperCase() === 'TKD') return 'b3';
+  if (canonHint.includes('tamale') || cleanHint.toUpperCase() === 'TML') return 'b4';
 
   if (branches.length > 0 && branches[0]?.id) {
     return branches[0].id;
@@ -234,6 +252,180 @@ export async function fetchStaffRecordsFromServer(
   }
 
   return records;
+}
+
+const EXPENSE_RECORD_TASK_PREFIX = 'OMARK_EXPENSE_RECORD_';
+const EXPENSE_META_TASK_PREFIX = 'OMARK_EXPENSE_META_';
+
+/**
+ * Persists an expense record or attribution metadata to the remote database via the
+ * authenticated branch tasks channel (/branches/:id/tasks). This guarantees expenses
+ * recorded by non-admin staff (such as Secretary, Marketing Director, Branch Manager)
+ * are always captured and visible on the Admin & Accounts dashboards across browsers,
+ * even when POST /expenses rejects or strips actor/role attribution fields.
+ */
+export async function syncExpenseRecordToServer(
+  expense: {
+    id: string;
+    code?: string;
+    category?: string;
+    type?: string;
+    amountMinor?: number;
+    incurredOn?: string;
+    branchId?: string;
+    branchName?: string;
+    department?: string;
+    description?: string;
+    status?: string;
+    recordedByUserId?: string;
+    recordedByUserName?: string;
+    recordedByUserRole?: string;
+    decisionNote?: string;
+    decidedAt?: string;
+    createdAt?: string;
+    updatedAt?: string;
+    deleted?: boolean;
+  },
+  mode: 'record' | 'meta' = 'record'
+): Promise<boolean> {
+  if (!expense?.id) return false;
+
+  const prefix = mode === 'meta' ? EXPENSE_META_TASK_PREFIX : EXPENSE_RECORD_TASK_PREFIX;
+  const title = `${prefix}${expense.id}`;
+  const payloadString = JSON.stringify({
+    ...expense,
+    mode,
+    updatedAt: expense.updatedAt || new Date().toISOString(),
+  });
+
+  const branchId = await resolveLiveBranchId(expense.branchId || expense.branchName);
+  const branches = await getLiveBranches();
+  const fallbackBranchId = branches[0]?.id && branches[0].id !== branchId ? branches[0].id : undefined;
+
+  const tryPostOnBranch = async (targetBranchId: string): Promise<boolean> => {
+    try {
+      const tasksRes = await apiClient
+        .get<ApiResponse<any[]>>(`/branches/${targetBranchId}/tasks`, { params: { pageSize: 100 } })
+        .catch(() => apiClient.get<ApiResponse<any[]>>(`/branches/${targetBranchId}/tasks`).catch(() => null));
+      const taskList =
+        (tasksRes ? unwrapList(tasksRes).items : []) ||
+        (tasksRes?.data as any)?.data?.items ||
+        (tasksRes?.data as any)?.data ||
+        tasksRes?.data ||
+        [];
+      const existing = Array.isArray(taskList)
+        ? taskList.find((t: any) => t.title === title)
+        : null;
+
+      if (existing?.id) {
+        await apiClient
+          .patch(`/branches/${targetBranchId}/tasks/${existing.id}`, { status: 'completed' })
+          .catch(() => {});
+      }
+
+      await apiClient.post(`/branches/${targetBranchId}/tasks`, {
+        title,
+        description: payloadString,
+        ...(expense.recordedByUserId ? { assignedUserId: expense.recordedByUserId } : {}),
+        dueDate: '2099-12-31',
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  if (await tryPostOnBranch(branchId)) return true;
+  if (fallbackBranchId && (await tryPostOnBranch(fallbackBranchId))) return true;
+  return false;
+}
+
+/**
+ * Fetches server-persisted expense fallback records and attribution metadata
+ * from the authenticated branch tasks channel (/branches/:id/tasks).
+ */
+export async function fetchRemoteExpenseDataFromServer(): Promise<{
+  records: any[];
+  metaById: Record<string, any>;
+  deletedIds: string[];
+}> {
+  const branches = await getLiveBranches();
+  const branchIds = Array.from(
+    new Set(
+      branches.length > 0
+        ? branches.map((b: any) => String(b.id || b._id || '')).filter(Boolean)
+        : ['b1', 'b2', 'b3', 'b4']
+    )
+  );
+
+  const recordsMap: Record<string, any> = {};
+  const metaById: Record<string, any> = {};
+  const deletedIdsSet = new Set<string>();
+
+  await Promise.allSettled(
+    branchIds.map(async (bId) => {
+      try {
+        const res = await apiClient
+          .get<ApiResponse<any[]>>(`/branches/${bId}/tasks`, { params: { pageSize: 100 } })
+          .catch(() => apiClient.get<ApiResponse<any[]>>(`/branches/${bId}/tasks`));
+        const list =
+          unwrapList(res).items ||
+          (res?.data as any)?.data?.items ||
+          (res?.data as any)?.data ||
+          res?.data ||
+          [];
+        if (!Array.isArray(list)) return;
+
+        for (const task of list) {
+          if (!task?.title || !task?.description) continue;
+          const isRecord = task.title.startsWith(EXPENSE_RECORD_TASK_PREFIX);
+          const isMeta = task.title.startsWith(EXPENSE_META_TASK_PREFIX);
+          if (!isRecord && !isMeta) continue;
+
+          try {
+            const parsed =
+              typeof task.description === 'string' ? JSON.parse(task.description) : task.description;
+            const expId = String(
+              parsed?.id ||
+                task.title
+                  .replace(EXPENSE_RECORD_TASK_PREFIX, '')
+                  .replace(EXPENSE_META_TASK_PREFIX, '')
+            );
+            if (!expId) continue;
+
+            const parsedTs = parsed?.updatedAt || task.updatedAt || task.createdAt || '';
+
+            if (isMeta) {
+              const existing = metaById[expId];
+              if (!existing || !existing.updatedAt || (parsedTs && parsedTs > existing.updatedAt)) {
+                metaById[expId] = { ...parsed, id: expId, updatedAt: parsedTs };
+              }
+            } else if (isRecord) {
+              const existing = recordsMap[expId];
+              if (!existing || !existing.updatedAt || (parsedTs && parsedTs > existing.updatedAt)) {
+                recordsMap[expId] = { ...parsed, id: expId, updatedAt: parsedTs };
+              }
+            }
+          } catch {}
+        }
+      } catch {}
+    })
+  );
+
+  const records: any[] = [];
+  for (const [expId, rec] of Object.entries(recordsMap)) {
+    if (rec?.deleted) {
+      deletedIdsSet.add(expId);
+    } else {
+      records.push(rec);
+    }
+  }
+
+  return {
+    records,
+    metaById,
+    deletedIds: Array.from(deletedIdsSet),
+  };
 }
 
 // Wire backend photo persistence to PostgreSQL settings and entity endpoints

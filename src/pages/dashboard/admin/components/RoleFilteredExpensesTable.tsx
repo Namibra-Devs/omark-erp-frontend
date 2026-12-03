@@ -72,9 +72,14 @@ import {
   getUserPhone,
   type UserEntity,
 } from '@/api/users';
-import { filterEntitiesByBranch } from '@/utils/branchIsolation';
+import { filterEntitiesByBranch, getBranchCanonicalKey, getUserBranchName } from '@/utils/branchIsolation';
 import { getStoredUserAssignment } from '@/utils/userAssignmentStorage';
 import { normalizeDepartmentName } from '@/utils/departmentExpenses';
+import {
+  SECRETARY_CATEGORIES,
+  MARKETING_DIRECTOR_CATEGORIES,
+  BRANCH_MANAGER_CATEGORIES,
+} from '@/utils/expenseRoleIsolation';
 import {
   resolveExpenseRecorderDefaults,
   resolveExpenseUserBranch,
@@ -215,7 +220,8 @@ export const RoleFilteredExpensesTable: React.FC<RoleFilteredExpensesTableProps>
     const byId = new Map<string, UserEntity>();
     const byName = new Map<string, UserEntity>();
     modalStaffUsers.forEach((u) => {
-      byId.set(u.id, u);
+      if (u.id) byId.set(String(u.id), u);
+      if ((u as any)._id) byId.set(String((u as any)._id), u);
       const fullName = getUserFullName(u).toLowerCase().trim();
       if (fullName) byName.set(fullName, u);
       const firstLast = `${u.firstName || ''} ${u.lastName || ''}`.toLowerCase().trim();
@@ -250,35 +256,54 @@ export const RoleFilteredExpensesTable: React.FC<RoleFilteredExpensesTableProps>
     const cleanRaw = rawExpenses.filter((e) => !isDummyFuelExpense(e));
 
     return cleanRaw.map((expense) => {
+      // Infer role from department / category when backend omits recordedByUserRole
+      const inferRoleFromContext = (): string | undefined => {
+        const dept = String(expense.department || '').toLowerCase();
+        const cat = String(expense.category || '').trim();
+        if (dept.includes('secretar') || dept === 'administration' || SECRETARY_CATEGORIES.includes(cat)) {
+          return 'secretary';
+        }
+        if (dept.includes('market') || MARKETING_DIRECTOR_CATEGORIES.includes(cat)) {
+          return 'marketing_director';
+        }
+        if (dept.includes('operat') || dept.includes('branch') || BRANCH_MANAGER_CATEGORIES.includes(cat)) {
+          return 'branch_manager';
+        }
+        if (dept.includes('financ') || dept.includes('account')) {
+          return 'accounts';
+        }
+        if (dept.includes('exec')) {
+          return 'admin';
+        }
+        return undefined;
+      };
+
       // 1. Resolve live user
       let matchedUser: UserEntity | undefined;
       if (expense.recordedByUserId) {
-        matchedUser = usersById.get(expense.recordedByUserId);
+        matchedUser = usersById.get(String(expense.recordedByUserId));
       }
       if (!matchedUser && expense.recordedByUserName) {
         matchedUser = usersByName.get(expense.recordedByUserName.toLowerCase().trim());
       }
-      // If still not matched, link to a live system staff member matching the expense's operational role
-      if (!matchedUser && liveUsers.length > 0) {
-        const targetRole = (expense.recordedByUserRole || '').toLowerCase();
-        matchedUser = liveUsers.find((u) => (u.role || '').toLowerCase() === targetRole);
-        // If current logged-in user matches this role, link to current user
-        if (user && (user.role || '').toLowerCase() === targetRole) {
+      const explicitOrInferredRole =
+        (expense.recordedByUserRole || '').toLowerCase().trim() || inferRoleFromContext();
+
+      // If still not matched by ID/name, link to a live system staff member matching the expense's operational role
+      if (!matchedUser && explicitOrInferredRole && liveUsers.length > 0) {
+        matchedUser = liveUsers.find((u) => (u.role || '').toLowerCase() === explicitOrInferredRole);
+        if (user && (user.role || '').toLowerCase() === explicitOrInferredRole) {
           matchedUser = user as unknown as UserEntity;
         }
       }
-      // If still no user, and current user exists, fallback to current user
-      if (!matchedUser && user) {
-        matchedUser = user as unknown as UserEntity;
-      }
 
-      // 2. Resolve live role
-      const liveRole = matchedUser?.role || expense.recordedByUserRole || 'secretary';
+      // 2. Resolve live role (never overwrite a non-admin expense's role with logged-in Admin)
+      const liveRole = matchedUser?.role || explicitOrInferredRole || 'secretary';
 
       // 3. Resolve live name
       const liveName = matchedUser
         ? getUserFullName(matchedUser)
-        : (expense.recordedByUserName || (user ? getUserFullName(user) : 'Staff Member'));
+        : (expense.recordedByUserName || 'Staff Member');
 
       // 4. Resolve live branch
       const userAssignment = matchedUser?.id ? getStoredUserAssignment(matchedUser.id) : undefined;
@@ -293,13 +318,16 @@ export const RoleFilteredExpensesTable: React.FC<RoleFilteredExpensesTableProps>
         userAssignment
       );
       const branchId = expense.branchId || resolvedBranch.branchId;
-      const liveBranchName = expense.branchName || resolvedBranch.branchName;
+      const liveBranchName =
+        getUserBranchName(expense.branchName || branchId, branches) ||
+        expense.branchName ||
+        resolvedBranch.branchName;
 
       // 5. Live contact & avatar info
       const liveAvatar = matchedUser?.avatarUrl || matchedUser?.photoUrl || matchedUser?.profilePictureUrl;
-      const liveEmail = matchedUser?.email || user?.email;
-      const livePhone = matchedUser ? getUserPhone(matchedUser) : (user ? getUserPhone(user as any) : undefined);
-      const liveDepartment = matchedUser?.department;
+      const liveEmail = matchedUser?.email;
+      const livePhone = matchedUser ? getUserPhone(matchedUser) : undefined;
+      const liveDepartment = normalizeDepartmentName(expense.department || matchedUser?.department, liveRole);
 
       return {
         ...expense,
@@ -308,6 +336,7 @@ export const RoleFilteredExpensesTable: React.FC<RoleFilteredExpensesTableProps>
         recordedByUserName: liveName,
         branchId,
         branchName: liveBranchName,
+        department: liveDepartment,
         liveAvatar,
         liveEmail,
         livePhone,
@@ -419,9 +448,16 @@ export const RoleFilteredExpensesTable: React.FC<RoleFilteredExpensesTableProps>
         return false;
       }
 
-      // Branch filter
-      if (branchFilter !== 'all' && expense.branchId !== branchFilter) {
-        return false;
+      // Branch filter (matches direct ID or canonical branch slot across ID/name variants)
+      if (branchFilter !== 'all') {
+        const selectedBranchObj = branches.find((b) => b.id === branchFilter);
+        const filterCanon = getBranchCanonicalKey(selectedBranchObj?.name || selectedBranchObj?.branchCode || branchFilter);
+        const expCanon = getBranchCanonicalKey(expense.branchName || expense.branchId);
+        const directMatch = expense.branchId === branchFilter;
+        const canonMatch = Boolean(filterCanon && expCanon && filterCanon === expCanon);
+        if (!directMatch && !canonMatch) {
+          return false;
+        }
       }
 
       // Date filter

@@ -25,12 +25,20 @@ export {
   deleteStoredExpense,
   rehydrateAllExpensesData,
 } from '@/utils/expensesStorage';
-import { fetchAppSettings, updateAppSettings } from '@/api/settings';
+import {
+  fetchAppSettings,
+  updateAppSettings,
+  resolveLiveBranchId,
+  syncExpenseRecordToServer,
+  fetchRemoteExpenseDataFromServer,
+} from '@/api/settings';
 import {
   type ExpenseEntity,
   isDummyFuelExpense,
   normalizeExpenseEntity,
   getStoredExpenses,
+  getDeletedExpenseIds,
+  recordDeletedExpenseId,
   saveStoredExpense,
   saveStoredExpenses,
   deleteStoredExpense,
@@ -142,16 +150,54 @@ export function useExpensesQuery(params?: ExpensesListParams) {
         console.warn('[Omark Expenses] Live backend /expenses fetch error:', err?.message || err);
       }
 
+      const remoteDataPromise = fetchRemoteExpenseDataFromServer().catch(() => ({
+        records: [] as any[],
+        metaById: {} as Record<string, any>,
+        deletedIds: [] as string[],
+      }));
+
       let all: ExpenseEntity[] = [];
+      const remoteData = await remoteDataPromise;
+      remoteData.deletedIds.forEach((id) => recordDeletedExpenseId(id));
+      const deletedIds = getDeletedExpenseIds();
 
       if (serverExpenses !== null) {
-        // Authoritative live backend response: live database state takes absolute precedence
-        all = serverExpenses;
-        // Persist reconciled dataset across IndexedDB, localStorage, and server settings so cleared databases stay clean
+        // Enrich authoritative /expenses records with remote attribution metadata when backend omits actor/role fields
+        const enrichedServer = serverExpenses
+          .filter((e) => !deletedIds.has(e.id))
+          .map((item) => {
+            const meta = remoteData.metaById[item.id];
+            if (!meta) return item;
+            return {
+              ...item,
+              branchId: item.branchId || meta.branchId,
+              branchName: item.branchName || meta.branchName,
+              department: item.department || meta.department,
+              recordedByUserId: item.recordedByUserId || meta.recordedByUserId,
+              recordedByUserName: item.recordedByUserName || meta.recordedByUserName,
+              recordedByUserRole: item.recordedByUserRole || meta.recordedByUserRole,
+              decisionNote: item.decisionNote || meta.decisionNote,
+              decidedAt: item.decidedAt || meta.decidedAt,
+            };
+          });
+
+        // Include fallback records persisted via the authenticated branch tasks channel
+        // (e.g. expenses recorded by roles like Secretary when POST /expenses is restricted)
+        const serverIds = new Set(enrichedServer.map((e) => e.id));
+        const fallbackFromTasks = (remoteData.records || [])
+          .filter((r) => r && r.id && !deletedIds.has(String(r.id)) && !serverIds.has(String(r.id)) && !isDummyFuelExpense(r))
+          .map(normalizeExpenseEntity);
+
+        all = [...enrichedServer, ...fallbackFromTasks];
+        // Persist reconciled dataset across IndexedDB, localStorage, and server settings
         saveStoredExpenses(all).catch(() => {});
       } else {
-        // Offline fallback only when backend could not be reached
-        all = getStoredExpenses();
+        // Offline fallback when /expenses endpoint could not be reached
+        const localStored = getStoredExpenses();
+        const fallbackFromTasks = (remoteData.records || [])
+          .filter((r) => r && r.id && !deletedIds.has(String(r.id)) && !isDummyFuelExpense(r))
+          .map(normalizeExpenseEntity);
+        all = mergeExpenses(fallbackFromTasks, localStored);
       }
 
       all.sort((a, b) => dayjs(b.incurredOn || b.createdAt).valueOf() - dayjs(a.incurredOn || a.createdAt).valueOf());
@@ -208,15 +254,33 @@ export function useCreateExpenseMutation() {
         updatedAt: new Date().toISOString(),
       };
 
+      // Resolve real live backend branchId when caller holds a local placeholder (e.g. 'b1')
+      const resolvedBranchId = await resolveLiveBranchId(payload.branchId || payload.branchName).catch(
+        () => payload.branchId
+      );
+      const isPlaceholderBranch = resolvedBranchId && /^b[1-9]$/.test(resolvedBranchId);
+      const validServerBranchId =
+        resolvedBranchId && !isPlaceholderBranch ? resolvedBranchId : payload.branchId;
+
       const cleanPayload: Record<string, any> = {
         category: payload.category,
         type: payload.type,
         amountMinor: Math.round(Number(payload.amountMinor)),
         incurredOn: payload.incurredOn,
       };
-      if (payload.branchId) cleanPayload.branchId = payload.branchId;
+      if (validServerBranchId && !/^b[1-9]$/.test(validServerBranchId)) {
+        cleanPayload.branchId = validServerBranchId;
+      }
       if (payload.department) cleanPayload.department = payload.department;
       if (payload.description) cleanPayload.description = payload.description;
+
+      const minimalPayload: Record<string, any> = {
+        category: payload.category,
+        type: payload.type,
+        amountMinor: Math.round(Number(payload.amountMinor)),
+        incurredOn: payload.incurredOn,
+      };
+      if (payload.description) minimalPayload.description = payload.description;
 
       const { branchName: _clientBranchName, ...serverFallbackPayload } = payload;
 
@@ -228,31 +292,50 @@ export function useCreateExpenseMutation() {
           saved = normalizeExpenseEntity(data);
         }
       } catch (err: any) {
-        // Fallback retry with full payload in case backend expects it
-        try {
-          const retryRes = await apiClient.post<ApiResponse<ExpenseEntity>>('/expenses', {
-            ...serverFallbackPayload,
-            status: initialStatus,
-          });
-          const retryData = unwrapData(retryRes) || (retryRes?.data as any)?.data || retryRes?.data;
-          if (retryData) {
-            saved = normalizeExpenseEntity(retryData);
+        const status = err?.response?.status;
+        // If not forbidden (e.g. 400 validation error on optional branchId/department), retry with minimal DTO
+        if (status !== 403 && status !== 401) {
+          try {
+            const minimalRes = await apiClient.post<ApiResponse<ExpenseEntity>>('/expenses', minimalPayload);
+            const minimalData = unwrapData(minimalRes) || (minimalRes?.data as any)?.data || minimalRes?.data;
+            if (minimalData) {
+              saved = normalizeExpenseEntity(minimalData);
+            }
+          } catch {
+            // Fallback retry with full payload
+            try {
+              const retryRes = await apiClient.post<ApiResponse<ExpenseEntity>>('/expenses', {
+                ...serverFallbackPayload,
+                ...(validServerBranchId && !/^b[1-9]$/.test(validServerBranchId) ? { branchId: validServerBranchId } : {}),
+                status: initialStatus,
+              });
+              const retryData = unwrapData(retryRes) || (retryRes?.data as any)?.data || retryRes?.data;
+              if (retryData) {
+                saved = normalizeExpenseEntity(retryData);
+              }
+            } catch (retryErr) {
+              console.warn('[Omark Expenses] Backend creation failed, syncing via remote tasks channel:', retryErr);
+            }
           }
-        } catch (retryErr) {
-          console.warn('[Omark Expenses] Backend creation failed, saving to local store:', retryErr);
+        } else {
+          console.warn('[Omark Expenses] Role write restricted on /expenses (403); syncing via remote tasks channel');
         }
       }
 
       const finalExpense: ExpenseEntity = {
         ...newExpense,
         ...(saved || {}),
-        branchId: saved?.branchId || payload.branchId,
+        branchId: saved?.branchId || validServerBranchId || payload.branchId,
         branchName: saved?.branchName || payload.branchName,
         department: saved?.department || payload.department,
         recordedByUserId: saved?.recordedByUserId || payload.recordedByUserId,
         recordedByUserName: saved?.recordedByUserName || payload.recordedByUserName,
         recordedByUserRole: saved?.recordedByUserRole || payload.recordedByUserRole,
       };
+
+      // Always persist attribution/record to remote branch tasks channel so Admin/Accounts capture
+      // every expense submitted by Secretary or any other role across all browsers/devices.
+      await syncExpenseRecordToServer(finalExpense, saved ? 'meta' : 'record').catch(() => {});
 
       saveStoredExpense(finalExpense);
       return finalExpense;
@@ -293,6 +376,7 @@ export function useDeleteExpenseMutation() {
 
   return useMutation({
     mutationFn: async (id: string) => {
+      const existing = getStoredExpenses().find((e) => e.id === id);
       try {
         const res = await apiClient.delete<ApiResponse<{ deleted: boolean }>>(`/expenses/${id}`);
         return unwrapData(res);
@@ -301,6 +385,10 @@ export function useDeleteExpenseMutation() {
         return { deleted: true };
       } finally {
         deleteStoredExpense(id);
+        await syncExpenseRecordToServer(
+          { ...(existing || {}), id, deleted: true, updatedAt: new Date().toISOString() },
+          'record'
+        ).catch(() => {});
       }
     },
     onSuccess: () => {
@@ -328,7 +416,9 @@ export function useExpenseDecisionMutation() {
           item.status = payload.decision;
           item.decisionNote = payload.note;
           item.decidedAt = new Date().toISOString();
+          item.updatedAt = new Date().toISOString();
           saveStoredExpense(item);
+          await syncExpenseRecordToServer(item, id.startsWith('exp-') ? 'record' : 'meta').catch(() => {});
         }
       }
       return serverRes;

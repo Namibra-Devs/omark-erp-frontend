@@ -100,6 +100,24 @@ export function normalizeExpenseEntity(raw: any): ExpenseEntity {
   const type: 'internal' | 'external' =
     String(raw.type || '').toLowerCase() === 'external' ? 'external' : 'internal';
 
+  const extractActorId = (actor: any): string | undefined => {
+    if (!actor) return undefined;
+    if (typeof actor === 'string') return actor;
+    if (typeof actor === 'object') return actor.id || actor._id || actor.userId || undefined;
+    return undefined;
+  };
+
+  const extractActorName = (actor: any): string | undefined => {
+    if (!actor || typeof actor !== 'object') return undefined;
+    const full = `${actor.firstName || ''} ${actor.lastName || ''}`.trim();
+    return actor.name || full || actor.email || undefined;
+  };
+
+  const extractActorRole = (actor: any): string | undefined => {
+    if (!actor || typeof actor !== 'object') return undefined;
+    return actor.role || undefined;
+  };
+
   return {
     id,
     code,
@@ -107,32 +125,58 @@ export function normalizeExpenseEntity(raw: any): ExpenseEntity {
     type,
     amountMinor,
     incurredOn: dayjs(incurredOn).isValid() ? dayjs(incurredOn).format('YYYY-MM-DD') : incurredOn,
-    branchId: raw.branchId || (typeof raw.branch === 'object' ? raw.branch?.id : raw.branch) || undefined,
-    branchName: raw.branchName || (typeof raw.branch === 'object' ? raw.branch?.name : undefined) || undefined,
+    branchId:
+      raw.branchId ||
+      (typeof raw.branch === 'object' ? (raw.branch?.id || raw.branch?._id) : raw.branch) ||
+      undefined,
+    branchName:
+      raw.branchName ||
+      (typeof raw.branch === 'object' ? raw.branch?.name : undefined) ||
+      undefined,
     department: raw.department || undefined,
     description: raw.description || raw.notes || raw.title || undefined,
     status,
     recordedByUserId:
       raw.recordedByUserId ||
+      raw.recordedById ||
       raw.userId ||
       raw.createdById ||
       raw.createdByUserId ||
-      (typeof raw.createdBy === 'object' ? raw.createdBy?.id : (typeof raw.createdBy === 'string' ? raw.createdBy : undefined)) ||
-      (typeof raw.user === 'object' ? raw.user?.id : undefined) ||
+      raw.submittedById ||
+      raw.staffId ||
+      extractActorId(raw.createdBy) ||
+      extractActorId(raw.recordedBy) ||
+      extractActorId(raw.submittedBy) ||
+      extractActorId(raw.createdByUser) ||
+      extractActorId(raw.user) ||
       undefined,
     recordedByUserName:
       raw.recordedByUserName ||
+      raw.recordedByName ||
       raw.userName ||
       raw.createdByName ||
-      (typeof raw.createdBy === 'object' ? (raw.createdBy?.name || `${raw.createdBy?.firstName || ''} ${raw.createdBy?.lastName || ''}`.trim()) : undefined) ||
-      (typeof raw.user === 'object' ? (raw.user?.name || `${raw.user?.firstName || ''} ${raw.user?.lastName || ''}`.trim()) : undefined) ||
+      raw.createdByUserName ||
+      raw.submittedByName ||
+      raw.staffName ||
+      extractActorName(raw.createdBy) ||
+      extractActorName(raw.recordedBy) ||
+      extractActorName(raw.submittedBy) ||
+      extractActorName(raw.createdByUser) ||
+      extractActorName(raw.user) ||
       undefined,
     recordedByUserRole:
       raw.recordedByUserRole ||
+      raw.recordedByRole ||
       raw.userRole ||
+      raw.createdByRole ||
+      raw.createdByUserRole ||
+      raw.submittedByRole ||
       raw.role ||
-      (typeof raw.createdBy === 'object' ? raw.createdBy?.role : undefined) ||
-      (typeof raw.user === 'object' ? raw.user?.role : undefined) ||
+      extractActorRole(raw.createdBy) ||
+      extractActorRole(raw.recordedBy) ||
+      extractActorRole(raw.submittedBy) ||
+      extractActorRole(raw.createdByUser) ||
+      extractActorRole(raw.user) ||
       undefined,
     decisionNote: raw.decisionNote || raw.rejectionNote || undefined,
     decidedAt: raw.decidedAt || undefined,

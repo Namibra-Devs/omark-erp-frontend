@@ -171,8 +171,13 @@ export function resolveExpenseUserBranch(
         (b) => getExpenseCanonicalBranchKey(b.name || b.branchCode || b.id) === canon
       );
       if (canonMatch) {
+        const existingHexId =
+          (user?.branchId && HEX_OBJECT_ID_RE.test(user.branchId) ? user.branchId : undefined) ||
+          (storedAssignment?.branchId && HEX_OBJECT_ID_RE.test(storedAssignment.branchId)
+            ? storedAssignment.branchId
+            : undefined);
         return {
-          branchId: user?.branchId || storedAssignment?.branchId || canonMatch.id,
+          branchId: existingHexId || canonMatch.id,
           branchName: canonMatch.name,
         };
       }
