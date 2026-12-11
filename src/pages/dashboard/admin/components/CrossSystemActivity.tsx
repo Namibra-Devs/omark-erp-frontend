@@ -26,7 +26,7 @@ import {
   ReloadOutlined,
 } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
-import { getStoredExpenses, type ExpenseEntity } from '@/api/expenses';
+import { useExpensesQuery, getStoredExpenses, type ExpenseEntity } from '@/api/expenses';
 import { getStoredStaffBonuses, type StaffBonusRecord } from '@/api/bonuses';
 import { getStoredComplaints, type ComplaintEntity } from '@/api/complaints';
 import { getStoredApprovals, type ApprovalItem } from '@/api/approvals';
@@ -48,8 +48,13 @@ export const CrossSystemActivity: React.FC<CrossSystemActivityProps> = ({ stats,
   const [drillDown, setDrillDown] = useState<DrillDownType>(null);
   const [modalSearch, setModalSearch] = useState('');
 
+  const { data: liveExpensesData } = useExpensesQuery();
+
   // Live collections for modal drill-down
-  const expenses = useMemo(() => getStoredExpenses(), [drillDown]);
+  const expenses = useMemo(
+    () => (liveExpensesData?.items && liveExpensesData.items.length > 0 ? liveExpensesData.items : getStoredExpenses()),
+    [liveExpensesData, drillDown]
+  );
   const bonuses = useMemo(() => getStoredStaffBonuses(), [drillDown]);
   const complaints = useMemo(() => getStoredComplaints(), [drillDown]);
   const approvals = useMemo(() => getStoredApprovals(), [drillDown]);

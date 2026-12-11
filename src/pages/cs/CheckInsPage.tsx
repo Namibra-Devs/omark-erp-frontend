@@ -46,7 +46,8 @@ import { useAuth } from '@/contexts/AuthContext';
 import { PageHeader } from '@/components/shared/PageHeader';
 import { useUsersQuery, getUserFullName } from '@/api/users';
 import { useBranchesQuery } from '@/api/branches';
-import { getUserBranchId, getBranchCanonicalKey } from '@/utils/branchIsolation';
+import { getUserBranchId, getBranchCanonicalKey, getUserBranchName } from '@/utils/branchIsolation';
+import '@/api/settings';
 import { tokens } from '@/constants/tokens';
 import { PhoneInput } from '@/components/shared/PhoneInput';
 import { markSeen } from '@/utils/seenTracker';
@@ -114,6 +115,7 @@ export const CheckInsPage: React.FC = () => {
     updateCheckIn,
     checkOutVisitor,
     deleteCheckIn,
+    refreshCheckIns,
   } = useCheckIns(selectedBranchId, branches);
 
   // Clear unread badge counter when viewing check-ins page
@@ -401,9 +403,12 @@ call or whatsapp: 054 602 9075`;
       const hostStaffName = hostStaff ? getUserFullName(hostStaff) : values.customHostStaff;
       const receptionistName = user?.firstName ? `${user.firstName} ${user.lastName || ''}`.trim() : 'Front Desk';
       const branchId = values.branchId || (selectedBranchId !== 'all' ? selectedBranchId : (currentBranchId || branches[0]?.id || 'b2'));
+      const branchObj = branches.find((b: any) => b.id === branchId || b.branchCode === branchId || b.name === branchId);
+      const branchName = branchObj?.name || getUserBranchName(branchId, branches);
 
       const newRecord = addCheckIn({
         branchId,
+        branchName,
         visitorName: values.visitorName.trim(),
         phoneNumber: values.phoneNumber.trim(),
         email: values.email?.trim() || undefined,
@@ -418,6 +423,7 @@ call or whatsapp: 054 602 9075`;
         notes: values.notes?.trim() || undefined,
         handledByUserId: user?.id,
         handledByName: receptionistName,
+        handledByRole: user?.role,
       });
 
       // Clear any conflicting active filters so the new visitor is guaranteed visible at the top
@@ -845,6 +851,14 @@ call or whatsapp: 054 602 9075`;
       <PageHeader
         title="Client & Visitor Check-Ins"
         actions={[
+          {
+            label: 'Refresh',
+            onClick: async () => {
+              await refreshCheckIns();
+              message.success('Client check-ins synced');
+            },
+            icon: <ReloadOutlined />,
+          },
           {
             label: 'Check In Client / Visitor',
             onClick: () => {

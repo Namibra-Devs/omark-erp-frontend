@@ -17,6 +17,7 @@ export interface CheckInRecord {
   id: string;
   code: string;
   branchId: string;
+  branchName?: string;
   visitorName: string;
   phoneNumber: string;
   email?: string;
@@ -32,6 +33,7 @@ export interface CheckInRecord {
   notes?: string;
   handledByUserId?: string;
   handledByName?: string;
+  handledByRole?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -130,6 +132,45 @@ export const DEFAULT_SEEDED_CHECK_INS: CheckInRecord[] = [
 
 const STORAGE_KEY = 'omark_check_ins_storage';
 const SESSION_BACKUP_KEY = 'omark_check_ins_session_backup';
+const DELETED_CHECKINS_KEY = 'omark_deleted_checkin_ids';
+
+type SyncCheckInFn = (record: CheckInRecord & { deleted?: boolean }) => Promise<boolean>;
+type FetchCheckInsFn = () => Promise<{ records: CheckInRecord[]; deletedIds: string[] }>;
+
+let syncCheckInFn: SyncCheckInFn | null = null;
+let fetchCheckInsFn: FetchCheckInsFn | null = null;
+let inFlightCheckInsRehydrate: Promise<CheckInRecord[]> | null = null;
+let lastCheckInsRehydrateAt = 0;
+
+/**
+ * Connects visitor check-in storage to the backend persistence channel without circular imports.
+ */
+export function setCheckInSyncHandlers(syncFn: SyncCheckInFn, fetchFn: FetchCheckInsFn): void {
+  syncCheckInFn = syncFn;
+  fetchCheckInsFn = fetchFn;
+}
+
+export function getDeletedCheckInIds(): Set<string> {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(DELETED_CHECKINS_KEY) : null;
+    if (!raw) return new Set<string>();
+    const parsed = JSON.parse(raw);
+    return new Set<string>(Array.isArray(parsed) ? parsed.map(String) : []);
+  } catch {
+    return new Set<string>();
+  }
+}
+
+export function recordDeletedCheckInId(id: string): void {
+  if (!id) return;
+  try {
+    const set = getDeletedCheckInIds();
+    set.add(String(id));
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(DELETED_CHECKINS_KEY, JSON.stringify(Array.from(set)));
+    }
+  } catch {}
+}
 
 declare global {
   interface Window {
@@ -139,11 +180,14 @@ declare global {
 
 export function getCheckIns(): CheckInRecord[] {
   let records: CheckInRecord[] = [];
+  const deletedIds = getDeletedCheckInIds();
+  let hadPersistedStorage = false;
 
   // 1. Try Primary localStorage
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
+    if (raw !== null) {
+      hadPersistedStorage = true;
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
         records = parsed;
@@ -192,9 +236,11 @@ export function getCheckIns(): CheckInRecord[] {
     }
   }
 
-  // 4. Default Seed if completely brand new
-  if (records.length === 0) {
-    records = DEFAULT_SEEDED_CHECK_INS;
+  // 4. Default Seed only if brand new (never resurrected if explicitly deleted/cleared)
+  if (records.length === 0 && !hadPersistedStorage) {
+    records = DEFAULT_SEEDED_CHECK_INS.filter((d) => !deletedIds.has(d.id));
+  } else {
+    records = records.filter((r) => r && r.id && !deletedIds.has(String(r.id)));
   }
 
   // Sync to all persistence layers
@@ -212,26 +258,100 @@ export function getCheckIns(): CheckInRecord[] {
 }
 
 export function saveCheckIns(records: CheckInRecord[]): void {
+  const deletedIds = getDeletedCheckInIds();
+  const cleanRecords = (Array.isArray(records) ? records : []).filter(
+    (r) => r && r.id && !deletedIds.has(String(r.id))
+  );
+
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(cleanRecords));
   } catch (err) {
     console.error('Failed to save check-ins to localStorage:', err);
   }
 
   try {
-    sessionStorage.setItem(SESSION_BACKUP_KEY, JSON.stringify(records));
+    sessionStorage.setItem(SESSION_BACKUP_KEY, JSON.stringify(cleanRecords));
   } catch (err) {
     console.error('Failed to save check-ins to sessionStorage:', err);
   }
 
   if (typeof window !== 'undefined') {
-    window.__omark_checkins_cache__ = records;
-    window.dispatchEvent(new CustomEvent('omark-checkins-changed', { detail: records }));
+    window.__omark_checkins_cache__ = cleanRecords;
+    window.dispatchEvent(new CustomEvent('omark-checkins-changed', { detail: cleanRecords }));
     window.dispatchEvent(new CustomEvent('omark-activity-changed'));
     try {
-      syncChannel?.postMessage({ type: 'checkins-updated', count: records.length });
+      syncChannel?.postMessage({ type: 'checkins-updated', count: cleanRecords.length });
     } catch (e) {}
   }
+}
+
+/**
+ * Pulls all visitor check-ins recorded by Customer Service, Secretary, and Branch desks
+ * from the remote database and merges them into the local store (newest updatedAt wins).
+ */
+export async function rehydrateCheckInsFromServer(force = false): Promise<CheckInRecord[]> {
+  if (!fetchCheckInsFn) return getCheckIns();
+  const now = Date.now();
+  if (!force && inFlightCheckInsRehydrate) {
+    return inFlightCheckInsRehydrate;
+  }
+  if (!force && now - lastCheckInsRehydrateAt < 3000) {
+    return getCheckIns();
+  }
+
+  inFlightCheckInsRehydrate = (async () => {
+    try {
+      const remote = await fetchCheckInsFn!();
+      if (Array.isArray(remote?.deletedIds)) {
+        remote.deletedIds.forEach((id) => recordDeletedCheckInId(id));
+      }
+      const deletedIds = getDeletedCheckInIds();
+      const localList = getCheckIns();
+      const mergedMap = new Map<string, CheckInRecord>();
+
+      for (const item of localList) {
+        if (item && item.id && !deletedIds.has(String(item.id))) {
+          mergedMap.set(item.id, item);
+        }
+      }
+
+      let changed = false;
+      for (const remoteItem of remote?.records || []) {
+        if (!remoteItem || !remoteItem.id || deletedIds.has(String(remoteItem.id))) continue;
+        const existing = mergedMap.get(remoteItem.id);
+        if (!existing) {
+          mergedMap.set(remoteItem.id, remoteItem);
+          changed = true;
+        } else {
+          const remoteTs = new Date(remoteItem.updatedAt || remoteItem.createdAt || 0).getTime();
+          const localTs = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
+          if (remoteTs > localTs) {
+            mergedMap.set(remoteItem.id, { ...existing, ...remoteItem });
+            changed = true;
+          }
+        }
+      }
+
+      const merged = Array.from(mergedMap.values()).sort(
+        (a, b) =>
+          new Date(b.checkInTime || b.createdAt || 0).getTime() -
+          new Date(a.checkInTime || a.createdAt || 0).getTime()
+      );
+
+      if (changed || remote?.deletedIds?.length) {
+        saveCheckIns(merged);
+      }
+      lastCheckInsRehydrateAt = Date.now();
+      return merged;
+    } catch (err) {
+      console.warn('[Client Check-Ins] Remote rehydration warning:', err);
+      return getCheckIns();
+    } finally {
+      inFlightCheckInsRehydrate = null;
+    }
+  })();
+
+  return inFlightCheckInsRehydrate;
 }
 
 export function addCheckIn(
@@ -272,6 +392,11 @@ export function addCheckIn(
 
   saveCheckIns([newRecord, ...all]);
 
+  // Persist immediately to backend database channel so Admin Dashboard sees CS & Secretary check-ins across all browsers
+  if (syncCheckInFn) {
+    syncCheckInFn(newRecord).catch(() => {});
+  }
+
   // Dispatch persistent system notification & activity log so Admin Dashboard instantly captures check-in
   try {
     const catLabel = visitorCategoryLabels[newRecord.category]?.label || newRecord.category;
@@ -281,9 +406,9 @@ export function addCheckIn(
       category: 'attendance',
       type: 'info',
       actorName: newRecord.handledByName || 'Front Desk Reception',
-      actorRole: 'secretary',
-      branchName: branchPrefix,
-      targetRole: ['admin', 'super_admin', 'branch_manager', 'secretary'],
+      actorRole: (newRecord.handledByRole as any) || 'secretary',
+      branchName: newRecord.branchName || branchPrefix,
+      targetRole: ['admin', 'super_admin', 'branch_manager', 'secretary', 'customer_service'],
       link: '/admin/dashboard',
       refId: newRecord.id,
     });
@@ -307,6 +432,11 @@ export function updateCheckIn(id: string, updates: Partial<CheckInRecord>): Chec
 
   all[index] = updated;
   saveCheckIns([...all]);
+
+  if (syncCheckInFn) {
+    syncCheckInFn(updated).catch(() => {});
+  }
+
   return updated;
 }
 
@@ -324,8 +454,8 @@ export function checkOutVisitor(id: string, notes?: string): CheckInRecord {
       category: 'attendance',
       type: 'success',
       actorName: updated.handledByName || 'Front Desk Reception',
-      actorRole: 'secretary',
-      targetRole: ['admin', 'super_admin', 'branch_manager', 'secretary'],
+      actorRole: (updated.handledByRole as any) || 'secretary',
+      targetRole: ['admin', 'super_admin', 'branch_manager', 'secretary', 'customer_service'],
       link: '/admin/dashboard',
       refId: updated.id,
     });
@@ -338,25 +468,61 @@ export function checkOutVisitor(id: string, notes?: string): CheckInRecord {
 
 export function deleteCheckIn(id: string): void {
   const all = getCheckIns();
+  const target = all.find((r) => r.id === id);
+  recordDeletedCheckInId(id);
   const updated = all.filter((r) => r.id !== id);
   saveCheckIns(updated);
+
+  if (syncCheckInFn) {
+    syncCheckInFn({
+      ...(target || ({ id, code: '', branchId: 'b1', visitorName: '', phoneNumber: '', category: 'other', purpose: '', checkInTime: '', status: 'canceled', createdAt: '' } as CheckInRecord)),
+      id,
+      deleted: true,
+      updatedAt: new Date().toISOString(),
+    }).catch(() => {});
+  }
 }
 
 export function useCheckIns(branchId?: string, branchesList?: any[]) {
   const [records, setRecords] = useState<CheckInRecord[]>(() => getCheckIns());
 
   useEffect(() => {
-    const refresh = () => setRecords(getCheckIns());
-    window.addEventListener('omark-checkins-changed', refresh);
-    window.addEventListener('storage', refresh);
-    if (syncChannel) {
-      syncChannel.onmessage = (e) => {
-        if (e.data?.type === 'checkins-updated') refresh();
-      };
-    }
+    const refreshLocal = () => setRecords(getCheckIns());
+    const syncRemote = () => {
+      rehydrateCheckInsFromServer().then((merged) => setRecords(merged)).catch(() => {});
+    };
+
+    // Initial remote sync on mount so CS, Secretary & Admin views share all check-ins
+    syncRemote();
+
+    const handleChannelMessage = (e: MessageEvent) => {
+      if (e.data?.type === 'checkins-updated') refreshLocal();
+    };
+    const handleVisibility = () => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        syncRemote();
+      }
+    };
+
+    window.addEventListener('omark-checkins-changed', refreshLocal);
+    window.addEventListener('storage', refreshLocal);
+    window.addEventListener('focus', syncRemote);
+    document.addEventListener('visibilitychange', handleVisibility);
+    syncChannel?.addEventListener('message', handleChannelMessage);
+
+    const interval = setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        syncRemote();
+      }
+    }, 30000);
+
     return () => {
-      window.removeEventListener('omark-checkins-changed', refresh);
-      window.removeEventListener('storage', refresh);
+      clearInterval(interval);
+      window.removeEventListener('omark-checkins-changed', refreshLocal);
+      window.removeEventListener('storage', refreshLocal);
+      window.removeEventListener('focus', syncRemote);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      syncChannel?.removeEventListener('message', handleChannelMessage);
     };
   }, []);
 
@@ -381,6 +547,12 @@ export function useCheckIns(branchId?: string, branchesList?: any[]) {
   const deleteCheckInDirect = (id: string) => {
     deleteCheckIn(id);
     setRecords((prev) => prev.filter((r) => r.id !== id));
+  };
+
+  const refreshCheckInsDirect = async () => {
+    const merged = await rehydrateCheckInsFromServer(true);
+    setRecords(merged);
+    return merged;
   };
 
   const filteredRecords = useMemo(() => {
@@ -423,5 +595,6 @@ export function useCheckIns(branchId?: string, branchesList?: any[]) {
     updateCheckIn: updateCheckInDirect,
     checkOutVisitor: checkOutVisitorDirect,
     deleteCheckIn: deleteCheckInDirect,
+    refreshCheckIns: refreshCheckInsDirect,
   };
 }

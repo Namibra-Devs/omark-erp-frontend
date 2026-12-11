@@ -119,3 +119,14 @@ test('Expense Defaults: never produces undefined in userName and formats unknown
   assert.equal(formatExpenseRoleLabel('custom_auditor'), 'Custom Auditor');
 });
 
+test('Expense Defaults: resolves canonical live ObjectId branchId instead of stale placeholder b1 when live branches loaded', () => {
+  const hexKumasiId = '6a9ecc352c8bf0658b4a1111';
+  const liveBranches = [{ id: hexKumasiId, name: 'Kumasi Main', branchCode: 'KMA' }];
+  const resolved = resolveExpenseUserBranch(
+    { id: 'usr-sec-1', role: 'secretary', branchId: 'b1' },
+    liveBranches
+  );
+  assert.equal(resolved.branchId, hexKumasiId);
+  assert.equal(resolved.branchName, 'Kumasi Main');
+});
+

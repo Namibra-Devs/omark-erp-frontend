@@ -1500,6 +1500,7 @@ export const SecretaryDashboardPage: React.FC = () => {
         recordedByUserId: expenseRecorderDefaults.userId,
         recordedByUserName: expenseRecorderDefaults.userName,
         recordedByUserRole: expenseRecorderDefaults.role,
+        status: 'pending',
       });
       message.success('Expense submitted successfully for Admin & Accounts approval!');
       setAddExpenseModal(false);

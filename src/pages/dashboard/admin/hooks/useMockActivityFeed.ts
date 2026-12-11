@@ -4,12 +4,13 @@
 import { useEffect, useState } from 'react';
 import { getStoredActivities } from '@/utils/activityNotificationEngine';
 import { getStoredApprovals } from '@/api/approvals';
-import { getStoredExpenses } from '@/api/expenses';
+import { getStoredExpenses, type ExpenseEntity } from '@/api/expenses';
 import { getStoredStaffBonuses } from '@/api/bonuses';
 import { getStoredComplaints } from '@/api/complaints';
 import { getStoredPayrollRecords } from '@/api/payroll';
 import { getStoredInteractions } from '@/utils/interactionStorage';
 import { getCheckIns, visitorCategoryLabels } from '@/utils/visitorCheckIns';
+import { getBranchCanonicalKey } from '@/utils/branchIsolation';
 import type { ActivityLog } from '../types';
 
 export interface MockActivityStats {
@@ -24,7 +25,16 @@ export interface MockActivityStats {
   totalCheckInsCount: number;
 }
 
-export const buildActivityLogs = (branchId?: string): ActivityLog[] => {
+const matchesBranchScope = (itemBranchId?: string, itemBranchName?: string, targetBranchId?: string): boolean => {
+  if (!targetBranchId) return true;
+  if (!itemBranchId && !itemBranchName) return true;
+  if (itemBranchId === targetBranchId) return true;
+  const targetCanon = getBranchCanonicalKey(targetBranchId);
+  const itemCanon = getBranchCanonicalKey(itemBranchName || itemBranchId);
+  return Boolean(targetCanon && itemCanon && targetCanon === itemCanon);
+};
+
+export const buildActivityLogs = (branchId?: string, liveExpenses?: ExpenseEntity[]): ActivityLog[] => {
   const formatTs = (iso: string) => (iso ? iso.replace('T', ' ').slice(0, 19) : '');
 
   // 1. Stored system notification events
@@ -38,11 +48,12 @@ export const buildActivityLogs = (branchId?: string): ActivityLog[] => {
   }));
 
   // 2. Live Expenses
-  const expenses = getStoredExpenses()
-    .filter((e) => !branchId || !e.branchId || e.branchId === branchId)
+  const expensesSource = Array.isArray(liveExpenses) && liveExpenses.length > 0 ? liveExpenses : getStoredExpenses();
+  const expenses = expensesSource
+    .filter((e) => matchesBranchScope(e.branchId, e.branchName, branchId))
     .map((e): ActivityLog => ({
       id: `exp-${e.id}`,
-      user: e.recordedByUserName || 'Accounts Dept',
+      user: e.recordedByUserName || 'Staff Member',
       action: 'Expense Recorded',
       details: `${e.category}: GHS ${(e.amountMinor / 100).toLocaleString(undefined, { minimumFractionDigits: 2 })} (${e.type === 'internal' ? 'Internal Ops' : 'External Project'}) — ${e.description || e.status}`,
       timestamp: formatTs(e.incurredOn || e.createdAt),
@@ -95,7 +106,7 @@ export const buildActivityLogs = (branchId?: string): ActivityLog[] => {
 
   // 7. Live Front-Desk Visitor Check-Ins & Check-Outs
   const checkIns = getCheckIns()
-    .filter((c) => !branchId || !c.branchId || c.branchId === branchId)
+    .filter((c) => matchesBranchScope(c.branchId, c.branchName, branchId))
     .map((c): ActivityLog => ({
       id: `chk-${c.id}`,
       user: c.handledByName || 'Front Desk',
@@ -124,10 +135,11 @@ export const buildActivityLogs = (branchId?: string): ActivityLog[] => {
     .slice(0, 50);
 };
 
-export const buildStats = (branchId?: string): MockActivityStats => {
+export const buildStats = (branchId?: string, liveExpenses?: ExpenseEntity[]): MockActivityStats => {
   // 1. Live Expenses
-  const expenses = getStoredExpenses().filter(
-    (e) => !branchId || !e.branchId || e.branchId === branchId
+  const expensesSource = Array.isArray(liveExpenses) && liveExpenses.length > 0 ? liveExpenses : getStoredExpenses();
+  const expenses = expensesSource.filter(
+    (e) => matchesBranchScope(e.branchId, e.branchName, branchId)
   );
   const totalExpensesMinor = expenses.reduce((sum, e) => sum + (e.amountMinor || 0), 0);
   const internalExpensesMinor = expenses
@@ -169,7 +181,7 @@ export const buildStats = (branchId?: string): MockActivityStats => {
 
   // 6. Live Visitor Check-Ins
   const checkIns = getCheckIns().filter(
-    (c) => !branchId || !c.branchId || c.branchId === branchId
+    (c) => matchesBranchScope(c.branchId, c.branchName, branchId)
   );
   const activeCheckInsCount = checkIns.filter((c) => c.status === 'in_premises').length;
   const totalCheckInsCount = checkIns.length;
@@ -187,14 +199,14 @@ export const buildStats = (branchId?: string): MockActivityStats => {
   };
 };
 
-export const useMockActivityFeed = (branchId?: string) => {
-  const [logs, setLogs] = useState<ActivityLog[]>(() => buildActivityLogs(branchId));
-  const [stats, setStats] = useState<MockActivityStats>(() => buildStats(branchId));
+export const useMockActivityFeed = (branchId?: string, liveExpenses?: ExpenseEntity[]) => {
+  const [logs, setLogs] = useState<ActivityLog[]>(() => buildActivityLogs(branchId, liveExpenses));
+  const [stats, setStats] = useState<MockActivityStats>(() => buildStats(branchId, liveExpenses));
 
   useEffect(() => {
     const refresh = () => {
-      setLogs(buildActivityLogs(branchId));
-      setStats(buildStats(branchId));
+      setLogs(buildActivityLogs(branchId, liveExpenses));
+      setStats(buildStats(branchId, liveExpenses));
     };
     refresh();
 
@@ -219,7 +231,7 @@ export const useMockActivityFeed = (branchId?: string) => {
       window.removeEventListener('omark-checkins-changed', refresh);
       window.removeEventListener('storage', refresh);
     };
-  }, [branchId]);
+  }, [branchId, liveExpenses]);
 
   return { logs, stats };
 };

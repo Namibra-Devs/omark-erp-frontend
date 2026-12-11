@@ -55,7 +55,8 @@ export const NavMenu: React.FC = () => {
 
   // ── Real Staff Nav-Badge Unseen Counts API ─────────────────────────────────
   const { data: apiUnseenCounts } = useUnseenCountsQuery(user?.id, !!user?.id);
-  const { records: checkInRecords } = useCheckIns(user?.branchId);
+  const isAdminOrHeadOffice = hasRole(['admin', 'super_admin']);
+  const { records: checkInRecords } = useCheckIns(isAdminOrHeadOffice ? undefined : user?.branchId);
 
   // GET /notifications is only accessible to admin/secretary/accounts on
   // the backend — every other role 403s, so notifications are hidden from

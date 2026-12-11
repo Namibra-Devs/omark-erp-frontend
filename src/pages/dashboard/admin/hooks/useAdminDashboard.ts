@@ -36,8 +36,10 @@ import {
 import { getStoredEntityBranch, recordEntityBranch, getBranchCanonicalKey } from '@/utils/branchIsolation';
 
 import { getStoredActivities } from '@/utils/activityNotificationEngine';
-import { getCheckIns, visitorCategoryLabels } from '@/utils/visitorCheckIns';
+import { getCheckIns, visitorCategoryLabels, rehydrateCheckInsFromServer, useCheckIns } from '@/utils/visitorCheckIns';
+import { useExpensesQuery } from '@/api/expenses';
 import { computeMonthlyCustomerRevenue } from '@/utils/monthlyCustomerRevenue';
+import '@/api/settings';
 
 // There is no activity-log endpoint anywhere in this API — "recent
 // activity" spanning attendance/payroll/prospects/appointments/properties/customers/deeds is
@@ -249,6 +251,8 @@ export const useAdminDashboard = () => {
   const { scopedAppointments: appointmentsList, isLoading: appointmentsLoading } = useScopedAppointments({ pageSize: 10 });
   const { data: propertiesData, isLoading: propertiesLoading } = usePropertiesQuery({ pageSize: 10 });
   const { data: deedsData, isLoading: deedsLoading } = useDeedsQuery({ pageSize: 10 });
+  const { data: expensesData } = useExpensesQuery();
+  const { records: syncedCheckIns } = useCheckIns();
 
   // There's no push/webhook mechanism in this API, so "live" for the
   // activity feed and its notification count means polling — refetch the
@@ -387,7 +391,11 @@ export const useAdminDashboard = () => {
   // ── Aggregated Activity Log Feed API ────────────────────────────────────
   const { data: apiActivityFeed = [] } = useActivityLogQuery(20, currentUser?.role === 'admin');
 
-  const { logs: mockActivityLogs, stats: mockActivityStats } = useMockActivityFeed(myAssignment.branchId);
+  const isGlobalAdmin = String(currentUser?.role || '').toLowerCase() === 'admin';
+  const { logs: mockActivityLogs, stats: mockActivityStats } = useMockActivityFeed(
+    isGlobalAdmin ? undefined : myAssignment.branchId,
+    expensesData?.items
+  );
 
   const activityLogs: ActivityLog[] = useMemo(() => {
     const live = buildLiveActivityLog({
@@ -410,7 +418,7 @@ export const useAdminDashboard = () => {
     return [...localActivityLogs, ...mappedApiFeed, ...live, ...mockActivityLogs]
       .sort((a, b) => (a.timestamp < b.timestamp ? 1 : -1))
       .slice(0, 30);
-  }, [prospectsData, customersData, appointmentsList, propertiesData, deedsData, localActivityLogs, mockActivityLogs, apiActivityFeed, checkInsRevision]);
+  }, [prospectsData, customersData, appointmentsList, propertiesData, deedsData, localActivityLogs, mockActivityLogs, apiActivityFeed, checkInsRevision, syncedCheckIns]);
 
   const newActivityCount = useMemo(
     () => activityLogs.filter((a) => a.timestamp > lastSeenActivityAt).length,
@@ -836,6 +844,8 @@ export const useAdminDashboard = () => {
     queryClient.invalidateQueries({ queryKey: ['properties'] });
     queryClient.invalidateQueries({ queryKey: ['deeds'] });
     queryClient.invalidateQueries({ queryKey: ['payment-plans'] });
+    queryClient.invalidateQueries({ queryKey: ['expenses'] });
+    rehydrateCheckInsFromServer(true).catch(() => {});
     refetchUsers();
     setLocalActivityLogs(prev => [
       makeLog('Dashboard Refreshed', 'Manual dashboard refresh', 'info'),

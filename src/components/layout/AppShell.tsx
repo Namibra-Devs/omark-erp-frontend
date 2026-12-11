@@ -6,6 +6,8 @@ import { NavMenu } from './NavMenu';
 import { TopHeader } from './TopHeader';
 import { rehydrateAllPaymentPlansData } from '@/utils/paymentPlansStorage';
 import { rehydrateAllExpensesData } from '@/utils/expensesStorage';
+import { rehydrateAllSettingsFromBackend } from '@/api/settings';
+import { rehydrateCheckInsFromServer } from '@/utils/visitorCheckIns';
 
 const { Sider, Content } = Layout;
 
@@ -16,8 +18,10 @@ export const AppShell: React.FC = () => {
   } = theme.useToken();
 
   useEffect(() => {
+    rehydrateAllSettingsFromBackend().catch(() => {});
     rehydrateAllPaymentPlansData().catch(() => {});
     rehydrateAllExpensesData().catch(() => {});
+    rehydrateCheckInsFromServer(true).catch(() => {});
   }, []);
 
   return (

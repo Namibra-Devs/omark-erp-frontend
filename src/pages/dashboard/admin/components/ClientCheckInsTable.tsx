@@ -50,7 +50,10 @@ import {
   type VisitorCategory,
 } from '@/utils/visitorCheckIns';
 import { PhoneInput } from '@/components/shared/PhoneInput';
-import { getUserBranchId } from '@/utils/branchIsolation';
+import { getUserBranchId, getUserBranchName } from '@/utils/branchIsolation';
+import { roleLabels } from '@/constants/enums';
+import type { Role } from '@/types';
+import '@/api/settings';
 
 dayjs.extend(relativeTime);
 
@@ -100,7 +103,9 @@ export const ClientCheckInsTable: React.FC<ClientCheckInsTableProps> = ({
     updateCheckIn,
     checkOutVisitor,
     deleteCheckIn,
+    refreshCheckIns,
   } = useCheckIns(selectedBranch, branches);
+  const [syncingCheckIns, setSyncingCheckIns] = useState(false);
 
   // Filters
   const [searchText, setSearchText] = useState('');
@@ -157,6 +162,7 @@ export const ClientCheckInsTable: React.FC<ClientCheckInsTableProps> = ({
         ? `${user.firstName} ${user.lastName || ''}`.trim()
         : 'Front Desk';
       const branch = values.branchId || (selectedBranch !== 'all' ? selectedBranch : (userBranchId || branches[0]?.id || 'b2'));
+      const branchName = getBranchName(branch);
 
       addCheckIn({
         visitorName: values.visitorName.trim(),
@@ -167,12 +173,14 @@ export const ClientCheckInsTable: React.FC<ClientCheckInsTableProps> = ({
         hostStaffName: values.hostStaffName?.trim() || undefined,
         hostDepartment: values.hostDepartment?.trim() || undefined,
         branchId: branch,
+        branchName,
         badgeNumber: values.badgeNumber?.trim() || undefined,
         notes: values.notes?.trim() || undefined,
         status: values.status || 'in_premises',
         checkInTime: new Date().toISOString(),
         handledByName: receptionistName,
         handledByUserId: user?.id,
+        handledByRole: user?.role,
       });
 
       message.success(`Client ${values.visitorName} checked in successfully!`);
@@ -198,9 +206,11 @@ export const ClientCheckInsTable: React.FC<ClientCheckInsTableProps> = ({
   };
 
   // Branch Name Resolver
-  const getBranchName = (bId: string) => {
+  const getBranchName = (bId: string, bName?: string) => {
+    const resolved = getUserBranchName(bName || bId, branches);
+    if (resolved) return resolved;
     const found = branches.find((b) => b.id === bId || b.branchCode === bId || b.name === bId);
-    return found?.name || bId || 'Main Office';
+    return found?.name || 'Kumasi Main';
   };
 
   // Columns definition
@@ -263,7 +273,7 @@ export const ClientCheckInsTable: React.FC<ClientCheckInsTableProps> = ({
             key: 'branch',
             render: (_: any, r: CheckInRecord) => (
               <Tag color="blue" icon={<ShopOutlined />} style={{ borderRadius: 4, fontSize: 11 }}>
-                {getBranchName(r.branchId)}
+                {getBranchName(r.branchId, r.branchName)}
               </Tag>
             ),
           },
@@ -283,6 +293,16 @@ export const ClientCheckInsTable: React.FC<ClientCheckInsTableProps> = ({
               Host: <span style={{ fontWeight: 500 }}>{r.hostStaffName}</span>
               {r.hostDepartment && (
                 <span style={{ color: '#8c8c8c', marginLeft: 4 }}>({r.hostDepartment})</span>
+              )}
+            </div>
+          )}
+          {r.handledByName && (
+            <div style={{ fontSize: 11, color: '#8c8c8c', marginTop: 2 }}>
+              Checked in by: <span style={{ fontWeight: 500 }}>{r.handledByName}</span>
+              {r.handledByRole && (
+                <Tag color={r.handledByRole === 'secretary' ? 'orange' : r.handledByRole === 'customer_service' ? 'green' : 'default'} style={{ fontSize: 10, marginLeft: 4, padding: '0 4px' }}>
+                  {roleLabels[r.handledByRole as Role] || r.handledByRole}
+                </Tag>
               )}
             </div>
           )}
@@ -410,6 +430,23 @@ export const ClientCheckInsTable: React.FC<ClientCheckInsTableProps> = ({
                 ))}
               </Select>
             )}
+
+            <Button
+              size="small"
+              icon={<ReloadOutlined spin={syncingCheckIns} />}
+              onClick={async () => {
+                setSyncingCheckIns(true);
+                try {
+                  await refreshCheckIns();
+                  message.success('Client check-ins synced');
+                } finally {
+                  setSyncingCheckIns(false);
+                }
+              }}
+              style={{ borderRadius: 6 }}
+            >
+              Sync
+            </Button>
 
             <Button
               type="primary"
@@ -796,7 +833,7 @@ export const ClientCheckInsTable: React.FC<ClientCheckInsTableProps> = ({
                 {visitorCategoryLabels[selectedRecord.category]?.label}
               </Tag>
             </Descriptions.Item>
-            <Descriptions.Item label="Branch">{getBranchName(selectedRecord.branchId)}</Descriptions.Item>
+            <Descriptions.Item label="Branch">{getBranchName(selectedRecord.branchId, selectedRecord.branchName)}</Descriptions.Item>
             <Descriptions.Item label="Purpose">{selectedRecord.purpose}</Descriptions.Item>
             <Descriptions.Item label="Host Staff">
               {selectedRecord.hostStaffName || 'General Reception'}{' '}
@@ -817,6 +854,7 @@ export const ClientCheckInsTable: React.FC<ClientCheckInsTableProps> = ({
             </Descriptions.Item>
             <Descriptions.Item label="Handled By">
               {selectedRecord.handledByName || 'Front Desk'}
+              {selectedRecord.handledByRole ? ` (${roleLabels[selectedRecord.handledByRole as Role] || selectedRecord.handledByRole})` : ''}
             </Descriptions.Item>
             {selectedRecord.notes && (
               <Descriptions.Item label="Notes">{selectedRecord.notes}</Descriptions.Item>

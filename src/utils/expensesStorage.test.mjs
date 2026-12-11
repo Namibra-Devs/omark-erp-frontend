@@ -123,3 +123,28 @@ test('Deletion Persistence: deleted expense does not resurrect from baseline', (
   const found = afterDelete.find((e) => e.id === target.id);
   assert.equal(found, undefined, 'Deleted expense should not appear in stored list');
 });
+
+test('Normalization: extracts MongoDB _id actor and role from populated createdBy / recordedBy subdocuments', () => {
+  const normalized = normalizeExpenseEntity({
+    _id: '69abc123def4567890123499',
+    category: 'Office Supplies',
+    type: 'internal',
+    amountMinor: 15000,
+    incurredOn: '2026-12-03',
+    status: 'pending',
+    branch: { _id: '69abc123def4567890123401', name: 'Kumasi Main' },
+    createdBy: {
+      _id: 'usr-sec-99',
+      firstName: 'Dorothy',
+      lastName: 'Fosuaa',
+      role: 'secretary',
+    },
+  });
+
+  assert.equal(normalized.id, '69abc123def4567890123499');
+  assert.equal(normalized.branchId, '69abc123def4567890123401');
+  assert.equal(normalized.branchName, 'Kumasi Main');
+  assert.equal(normalized.recordedByUserId, 'usr-sec-99');
+  assert.equal(normalized.recordedByUserName, 'Dorothy Fosuaa');
+  assert.equal(normalized.recordedByUserRole, 'secretary');
+});

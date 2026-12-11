@@ -21,6 +21,10 @@ import {
   rehydrateDeletedAppointmentIdsFromSettings,
   setAppointmentSettingsHandlers,
 } from '@/utils/appointmentStorage';
+import {
+  setCheckInSyncHandlers,
+  type CheckInRecord,
+} from '@/utils/visitorCheckIns';
 
 let cachedBranches: any[] = [];
 
@@ -427,6 +431,136 @@ export async function fetchRemoteExpenseDataFromServer(): Promise<{
     deletedIds: Array.from(deletedIdsSet),
   };
 }
+
+const CHECKIN_RECORD_TASK_PREFIX = 'OMARK_CHECKIN_RECORD_';
+
+/**
+ * Persists a front-desk Client Check-In record (from Customer Service, Secretary, or Branch Desk)
+ * to the remote database via the authenticated branch tasks channel (/branches/:id/tasks)
+ * so every check-in is captured and visible on the Admin Dashboard across all browsers.
+ */
+export async function syncCheckInRecordToServer(
+  record: CheckInRecord & { deleted?: boolean }
+): Promise<boolean> {
+  if (!record?.id) return false;
+
+  const title = `${CHECKIN_RECORD_TASK_PREFIX}${record.id}`;
+  const payloadString = JSON.stringify({
+    ...record,
+    updatedAt: record.updatedAt || new Date().toISOString(),
+  });
+
+  const branchId = await resolveLiveBranchId(record.branchId || record.branchName);
+  const branches = await getLiveBranches();
+  const fallbackBranchId = branches[0]?.id && branches[0].id !== branchId ? branches[0].id : undefined;
+
+  const tryPostOnBranch = async (targetBranchId: string): Promise<boolean> => {
+    try {
+      const tasksRes = await apiClient
+        .get<ApiResponse<any[]>>(`/branches/${targetBranchId}/tasks`, { params: { pageSize: 100 } })
+        .catch(() => apiClient.get<ApiResponse<any[]>>(`/branches/${targetBranchId}/tasks`).catch(() => null));
+      const taskList =
+        (tasksRes ? unwrapList(tasksRes).items : []) ||
+        (tasksRes?.data as any)?.data?.items ||
+        (tasksRes?.data as any)?.data ||
+        tasksRes?.data ||
+        [];
+      const existing = Array.isArray(taskList)
+        ? taskList.find((t: any) => t.title === title)
+        : null;
+
+      if (existing?.id) {
+        await apiClient
+          .patch(`/branches/${targetBranchId}/tasks/${existing.id}`, { status: 'completed' })
+          .catch(() => {});
+      }
+
+      await apiClient.post(`/branches/${targetBranchId}/tasks`, {
+        title,
+        description: payloadString,
+        ...(record.handledByUserId ? { assignedUserId: record.handledByUserId } : {}),
+        dueDate: '2099-12-31',
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  if (await tryPostOnBranch(branchId)) return true;
+  if (fallbackBranchId && (await tryPostOnBranch(fallbackBranchId))) return true;
+  return false;
+}
+
+/**
+ * Fetches all front-desk Client Check-In records submitted by Customer Service,
+ * Secretary, and Branch staff across all live branches.
+ */
+export async function fetchRemoteCheckInsFromServer(): Promise<{
+  records: CheckInRecord[];
+  deletedIds: string[];
+}> {
+  const branches = await getLiveBranches();
+  const branchIds = Array.from(
+    new Set(
+      branches.length > 0
+        ? branches.map((b: any) => String(b.id || b._id || '')).filter(Boolean)
+        : ['b1', 'b2', 'b3', 'b4']
+    )
+  );
+
+  const recordsMap: Record<string, CheckInRecord & { deleted?: boolean }> = {};
+
+  await Promise.allSettled(
+    branchIds.map(async (bId) => {
+      try {
+        const res = await apiClient
+          .get<ApiResponse<any[]>>(`/branches/${bId}/tasks`, { params: { pageSize: 100 } })
+          .catch(() => apiClient.get<ApiResponse<any[]>>(`/branches/${bId}/tasks`));
+        const list =
+          unwrapList(res).items ||
+          (res?.data as any)?.data?.items ||
+          (res?.data as any)?.data ||
+          res?.data ||
+          [];
+        if (!Array.isArray(list)) return;
+
+        for (const task of list) {
+          if (!task?.title || !task?.description) continue;
+          if (!task.title.startsWith(CHECKIN_RECORD_TASK_PREFIX)) continue;
+
+          try {
+            const parsed =
+              typeof task.description === 'string' ? JSON.parse(task.description) : task.description;
+            const chkId = String(parsed?.id || task.title.replace(CHECKIN_RECORD_TASK_PREFIX, ''));
+            if (!chkId) continue;
+
+            const parsedTs = parsed?.updatedAt || task.updatedAt || task.createdAt || '';
+            const existing = recordsMap[chkId];
+            if (!existing || !existing.updatedAt || (parsedTs && parsedTs > existing.updatedAt)) {
+              recordsMap[chkId] = { ...parsed, id: chkId, updatedAt: parsedTs };
+            }
+          } catch {}
+        }
+      } catch {}
+    })
+  );
+
+  const records: CheckInRecord[] = [];
+  const deletedIds: string[] = [];
+  for (const [chkId, rec] of Object.entries(recordsMap)) {
+    if (rec?.deleted) {
+      deletedIds.push(chkId);
+    } else {
+      records.push(rec);
+    }
+  }
+
+  return { records, deletedIds };
+}
+
+// Wire visitor check-in persistence to remote branch tasks channel
+setCheckInSyncHandlers(syncCheckInRecordToServer, fetchRemoteCheckInsFromServer);
 
 // Wire backend photo persistence to PostgreSQL settings and entity endpoints
 setPhotoSettingsHandlers(
